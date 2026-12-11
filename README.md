@@ -1,16 +1,16 @@
-# AgentOps Guard — Unified Local AI-Agent Security (HTTP 403) + Hard Budget (HTTP 429) Firewall
+# AgentOps Guard: Local AI-Agent Security (HTTP 403) + Hard Budget (HTTP 429) Firewall
 
 ![AgentOps Guard Banner](docs/assets/agentops-github-og-1280x640.png)
 
 ![AgentOps Guard Live Demo](docs/assets/agentops_firewall_demo.gif)
 
-**One zero-dependency loopback (`127.0.0.1`) proxy that stops BOTH prompt-injection / secret-exfiltration attacks (`HTTP 403 AGENTSHIELD_BLOCKED`) AND runaway API token cost loops (`HTTP 429 BUDGET_CAP_EXCEEDED`) BEFORE any request leaves your host.**
+**One zero-dependency loopback (`127.0.0.1`) proxy that stops prompt-injection / secret-exfiltration attacks (`HTTP 403 AGENTSHIELD_BLOCKED`) and runaway token cost loops (`HTTP 429 BUDGET_CAP_EXCEEDED`) before any request leaves your host.**
 
 ## Why One Dual-Gate Firewall?
 
-Shipping autonomous AI coding, support, or MCP agents without pre-request guardrails exposes two immediate production failure modes:
-1. **Security Exploits (`Gate 1 — HTTP 403 AGENTSHIELD_BLOCKED`)**: Prompt injection, MCP `<IMPORTANT>` tool poisoning, invisible Unicode Tags (`U+E0000`), Trojan Source BiDi controls, Base64 smuggling, and accidental secret/credential exfiltration — stopped in **`0.136 ms` avg / `0.181 ms` p95** BEFORE upstream transmission.
-2. **Runaway API Spend (`Gate 2 — HTTP 429 BUDGET_CAP_EXCEEDED`)**: Infinite retry loops and uncached context blowups burning `$500–$5,000` overnight — halted atomically via SQLite WAL per-session, daily UTC, and per-minute velocity USD caps across 28 built-in LLM rates BEFORE hitting your card.
+Running autonomous coding or MCP agents without pre-request gates exposes two headaches I hit immediately:
+1. **Security Exploits (`Gate 1: HTTP 403 AGENTSHIELD_BLOCKED`)**: Prompt injection, MCP `<IMPORTANT>` tool poisoning, invisible Unicode Tags (`U+E0000`), Trojan Source BiDi controls, Base64 smuggling, and accidental credential exfiltration stopped in **`0.136 ms` avg / `0.181 ms` p95** before upstream transmission.
+2. **Runaway API Spend (`Gate 2: HTTP 429 BUDGET_CAP_EXCEEDED`)**: Infinite retry loops and uncached context blowups halted atomically via SQLite WAL per-session, daily UTC, and per-minute velocity USD caps across 28 built-in LLM rates before hitting your card.
 
 ## Verified Benchmarks (Pure Python Stdlib, Zero Core Deps)
 
@@ -40,8 +40,8 @@ python -m agentops_guard.cli serve --port 8420 --session-cap 2.00 --daily-cap 10
 
 ![AgentOps Guard Feature Card](docs/assets/agentops-feature-1200x675.png)
 
-Need commercial team/org distribution rights, offline Ed25519 `AGOPS` licensing, bundled `AgentShield Pro` + `TokenForge Pro` CI/MCP policy packs, and 14-day refund protection?
-- **AgentOps Guard Enterprise Bundle ($129 Team [5 seats] · $299 Org Unlimited — Live Paid Checkout):** [https://lllooo165.itch.io/agentops-guard](https://lllooo165.itch.io/agentops-guard)
+Need commercial team/org distribution rights, offline Ed25519 `AGOPS` licensing, bundled `AgentShield Pro` + `TokenForge Pro` CI/MCP policy packs, and a 14-day refund policy?
+- **AgentOps Guard Bundle ($129 Team [5 seats] · $299 Org Unlimited):** [https://lllooo165.itch.io/agentops-guard](https://lllooo165.itch.io/agentops-guard)
 - **Standalone AgentShield Pro ($19 / $49 / $149):** [https://lllooo165.itch.io/agentshield-pro](https://lllooo165.itch.io/agentshield-pro)
 - **Standalone TokenForge Pro ($29 / $79 / $199):** [https://lllooo165.itch.io/tokenforge-pro](https://lllooo165.itch.io/tokenforge-pro)
 - **Try Live Firewall Sandbox:** [https://caliperdev.site/playgrounds/agentops_firewall_sandbox.html](https://caliperdev.site/playgrounds/agentops_firewall_sandbox.html)
@@ -49,4 +49,4 @@ Need commercial team/org distribution rights, offline Ed25519 `AGOPS` licensing,
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License (see [LICENSE](LICENSE)).
