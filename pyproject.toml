@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentops-guard"
+version = "1.0.0"
+description = "Unified Local Loopback AI-Agent Security (HTTP 403) + Hard USD Budget Circuit-Breaker (HTTP 429) Firewall Proxy"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+keywords = ["ai-security", "finops", "mcp", "prompt-injection", "budget-proxy", "llm-firewall", "owasp-llm"]
+dependencies = []
+
+[project.optional-dependencies]
+crypto = ["cryptography>=42.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+agentops-guard = "agentops_guard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agentops_guard*", "agentshield*", "tokenforge*"]
