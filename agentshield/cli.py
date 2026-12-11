@@ -5,10 +5,11 @@ Subcommands:
 - scan-path      Recursively scan a file or repository directory
 - audit-mcp      Audit an MCP `tools/list` JSON manifest
 - supply-chain   Audit requirements.txt / pyproject.toml / package.json manifests
-- serve-mcp      Start the zero-dependency JSON-RPC 2.0 MCP stdio server
-- rules          Inspect built-in OWASP LLM Top 10 & MCP rules
-- verify-license Verify an offline `ASHLD-ed1` or `ASHLD-v1` license key
-- benchmark      Measure real p50 / p95 / p99 scan latency on realistic prompts
+- serve-mcp       Start the zero-dependency JSON-RPC 2.0 MCP stdio server
+- attribute-trace Forensic human vs autonomous vs rogue-agent trace attribution
+- rules           Inspect built-in OWASP LLM Top 10 & MCP rules
+- verify-license  Verify an offline `ASHLD-ed1` or `ASHLD-v1` license key
+- benchmark       Measure real p50 / p95 / p99 scan latency on realistic prompts
 """
 
 from __future__ import annotations
@@ -23,6 +24,11 @@ import time
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import __version__
+from .attribution import (
+    VERDICT_ROGUE,
+    attribute_session,
+    render_attribution_terminal,
+)
 from .license_verifier import verify_license
 from .mcp_server import serve_stdio
 from .reporters import render_html, render_json, render_sarif, render_terminal
@@ -285,6 +291,38 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_attribute_trace(args: argparse.Namespace) -> int:
+    if args.stdin:
+        raw_text = sys.stdin.read()
+        default_sid = args.session_id or "stdin-trace"
+    elif args.trace:
+        p = Path(args.trace)
+        if not p.exists():
+            print(f"Error: trace file does not exist: {p}", file=sys.stderr)
+            return 2
+        raw_text = p.read_text(encoding="utf-8")
+        default_sid = args.session_id or p.stem
+    else:
+        print("Error: provide a JSON trace file path or --stdin.", file=sys.stderr)
+        return 2
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        print(f"Error: invalid JSON trace: {exc}", file=sys.stderr)
+        return 2
+
+    res = attribute_session(parsed, session_id=args.session_id or (parsed.get("session_id") if isinstance(parsed, dict) else default_sid))
+    if args.output_json:
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(render_attribution_terminal(res), end="")
+
+    if args.fail_on_rogue and res.verdict == VERDICT_ROGUE:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentshield",
@@ -328,6 +366,18 @@ def build_parser() -> argparse.ArgumentParser:
     # serve-mcp
     p_srv = sub.add_parser("serve-mcp", help="Run JSON-RPC 2.0 MCP Server over stdio.")
     p_srv.set_defaults(func=lambda _args: serve_stdio())
+
+    # attribute-trace
+    p_attr = sub.add_parser(
+        "attribute-trace",
+        help="Forensic attribution & early warning over a tool-call session JSON trace.",
+    )
+    p_attr.add_argument("trace", nargs="?", default=None, help="Path to JSON trace file (array of events or {session_id, events}).")
+    p_attr.add_argument("--stdin", action="store_true", help="Read JSON trace from stdin.")
+    p_attr.add_argument("--session-id", default=None, help="Optional session identifier override.")
+    p_attr.add_argument("--fail-on-rogue", action="store_true", help="Exit with code 1 when verdict is ROGUE_HIJACKED_AGENT.")
+    p_attr.add_argument("--json", dest="output_json", action="store_true", help="Output structured JSON.")
+    p_attr.set_defaults(func=_cmd_attribute_trace)
 
     # rules
     p_rules = sub.add_parser("rules", help="List built-in OWASP LLM Top 10 & MCP rules.")

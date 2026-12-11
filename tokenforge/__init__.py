@@ -10,6 +10,14 @@ from .analyzer import (
     generate_synthetic_trajectory,
 )
 from .budget_proxy import BudgetConfig, BudgetLedger, BudgetProxyServer
+from .cache_and_routing_optimizer import (
+    DEFAULT_ROUTING_TIERS,
+    RoutingTierSpec,
+    optimize_multi_model_routing,
+    run_optimizer_bundle,
+    simulate_prompt_cache,
+    simulate_runaway_blast_radius,
+)
 from .license_verifier import (
     LicenseStatus,
     require_tier,
@@ -26,7 +34,7 @@ from .pricing import (
 )
 from .reporter import format_terminal_report, render_finops_html
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -42,6 +50,12 @@ __all__ = [
     "BudgetConfig",
     "BudgetLedger",
     "BudgetProxyServer",
+    "DEFAULT_ROUTING_TIERS",
+    "RoutingTierSpec",
+    "simulate_prompt_cache",
+    "simulate_runaway_blast_radius",
+    "optimize_multi_model_routing",
+    "run_optimizer_bundle",
     "LicenseStatus",
     "verify_license_key",
     "sign_license_hmac",

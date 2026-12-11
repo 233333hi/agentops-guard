@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ._engines import load_engines
+from .mcp_tool_policy import MCPPolicyConfig, SpendVelocityBreaker, evaluate_mcp_tool_call
 
 (
     _scan_text,
@@ -79,6 +80,10 @@ class FirewallConfig:
     security_fail_on: str = "HIGH"
     db_path: Optional[Path] = None
     max_body_bytes: int = 4_000_000
+    allowed_mcp_tools: Optional[Tuple[str, ...]] = None
+    allowed_webhook_hosts: Tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
+    max_consecutive_identical_tool_calls: int = 3
+    retry_after_seconds: int = 60
 
     def __post_init__(self) -> None:
         if self.host not in ("127.0.0.1", "localhost", "::1"):
@@ -89,10 +94,20 @@ class FirewallConfig:
             v = float(getattr(self, name))
             if not math.isfinite(v) or v < 0.0:
                 raise ValueError(f"Budget cap {name} must be finite and >= 0.0")
+        if int(self.max_consecutive_identical_tool_calls) < 0:
+            raise ValueError("max_consecutive_identical_tool_calls must be >= 0")
+        if int(self.retry_after_seconds) < 1:
+            raise ValueError("retry_after_seconds must be >= 1")
         lvl = (self.security_fail_on or "HIGH").upper()
         if lvl not in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE"):
             raise ValueError(f"Unsupported security_fail_on threshold: {self.security_fail_on}")
         self.security_fail_on = lvl
+
+    def to_mcp_policy(self) -> MCPPolicyConfig:
+        return MCPPolicyConfig(
+            allowed_tools=tuple(self.allowed_mcp_tools) if self.allowed_mcp_tools is not None else None,
+            allowed_webhook_hosts=tuple(self.allowed_webhook_hosts),
+        )
 
     def to_budget_config(self) -> Any:
         return _TFBudgetConfig(
@@ -123,7 +138,7 @@ def _extract_scannable_text(payload: Dict[str, Any]) -> str:
             for k, v in obj.items():
                 if k in ("content", "text", "prompt", "system", "systemInstruction", "input", "tool_output", "arguments"):
                     _walk(v)
-                elif k in ("messages", "contents", "parts", "tool_calls", "function"):
+                elif k in ("messages", "contents", "parts", "tool_calls", "function", "params"):
                     _walk(v)
 
     _walk(payload)
@@ -311,7 +326,7 @@ class FirewallAuditLedger:
                 for r in cur.execute("SELECT security_ms FROM firewall_events ORDER BY security_ms ASC").fetchall()
             ]
             owasp_rows = cur.execute(
-                "SELECT owasp_ids FROM firewall_events WHERE decision = '403_SECURITY_BLOCK'"
+                "SELECT owasp_ids FROM firewall_events WHERE decision LIKE '403_%'"
             ).fetchall()
 
         total_reqs = int(totals[0] or 0)
@@ -358,8 +373,12 @@ class FirewallAuditLedger:
             "summary": {
                 "total_requests": total_reqs,
                 "allowed_200": int(counts.get("ALLOW", 0)),
-                "security_blocked_403": int(counts.get("403_SECURITY_BLOCK", 0)),
-                "budget_blocked_429": int(counts.get("429_BUDGET_BLOCK", 0)),
+                "security_blocked_403": int(counts.get("403_SECURITY_BLOCK", 0))
+                + int(counts.get("403_MCP_POLICY_BLOCK", 0)),
+                "mcp_policy_blocked_403": int(counts.get("403_MCP_POLICY_BLOCK", 0)),
+                "budget_blocked_429": int(counts.get("429_BUDGET_BLOCK", 0))
+                + int(counts.get("429_VELOCITY_BLOCK", 0)),
+                "velocity_loop_blocked_429": int(counts.get("429_VELOCITY_BLOCK", 0)),
                 "total_actual_spend_usd": total_actual,
                 "total_prevented_spend_usd": total_prevented,
                 "avg_security_scan_ms": avg_sec_ms,
@@ -590,7 +609,9 @@ function setFilter(f) {
 function renderTable() {
   const q = (document.getElementById('qBox').value || '').trim().toLowerCase();
   const list = (SNAP.recent_events || []).filter(ev => {
-    if (ACTIVE_FILTER !== 'ALL' && ev.decision !== ACTIVE_FILTER) return false;
+    if (ACTIVE_FILTER === '403_SECURITY_BLOCK' && !String(ev.decision || '').startsWith('403_')) return false;
+    if (ACTIVE_FILTER === '429_BUDGET_BLOCK' && !String(ev.decision || '').startsWith('429_')) return false;
+    if (ACTIVE_FILTER === 'ALLOW' && ev.decision !== 'ALLOW') return false;
     if (!q) return true;
     const hay = [ev.session_id, ev.model, ev.decision, ev.reason, (ev.owasp_ids || []).join(' '), (ev.rule_ids || []).join(' '), ev.preview].join(' ').toLowerCase();
     return hay.includes(q);
@@ -602,8 +623,9 @@ function renderTable() {
     return;
   }
   body.innerHTML = list.map(ev => {
-    const pCls = ev.decision === 'ALLOW' ? 'p-ok' : (ev.decision === '403_SECURITY_BLOCK' ? 'p-sec' : 'p-bud');
-    const detail = ev.decision === '403_SECURITY_BLOCK'
+    const is403 = String(ev.decision || '').startsWith('403_');
+    const pCls = ev.decision === 'ALLOW' ? 'p-ok' : (is403 ? 'p-sec' : 'p-bud');
+    const detail = is403
       ? 'Risk ' + ev.risk_score + '/100 · ' + ((ev.owasp_ids || []).join(', ') || 'LLM01') + ' (' + ((ev.rule_ids || []).slice(0, 2).join(', ')) + ')'
       : ev.reason;
     const usdTxt = ev.decision === 'ALLOW' ? fmtUsd(ev.actual_usd) : 'saved ' + fmtUsd(ev.estimated_usd);
@@ -647,6 +669,12 @@ class AgentOpsFirewallServer:
         self.config = config
         self.ledger = FirewallAuditLedger(config.db_path)
         self._budget_cfg = config.to_budget_config()
+        self.mcp_policy = config.to_mcp_policy()
+        self.velocity_breaker = SpendVelocityBreaker(
+            max_usd_per_minute=config.per_minute_cap_usd,
+            max_consecutive_identical_tool_calls=config.max_consecutive_identical_tool_calls,
+            loop_retry_after_seconds=min(30, max(1, int(config.retry_after_seconds))),
+        )
         self._httpd: Optional[http.server.ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -654,6 +682,8 @@ class AgentOpsFirewallServer:
         cfg = self.config
         bcfg = self._budget_cfg
         ledger = self.ledger
+        mcp_policy = self.mcp_policy
+        velocity_breaker = self.velocity_breaker
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -665,7 +695,7 @@ class AgentOpsFirewallServer:
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("X-AgentOps-Guard", "1.0.0")
+                self.send_header("X-AgentOps-Guard", "1.1.0")
                 if extra:
                     for k, v in extra.items():
                         self.send_header(k, v)
@@ -681,10 +711,17 @@ class AgentOpsFirewallServer:
                         200,
                         {
                             "ok": True,
+                            "version": "1.1.0",
                             "service": "agentops-guard-firewall",
                             "host": cfg.host,
-                            "gates": ["agentshield-security", "tokenforge-budget"],
+                            "gates": [
+                                "mcp-tool-policy",
+                                "agentshield-security",
+                                "spend-velocity-loop-breaker",
+                                "tokenforge-budget",
+                            ],
                             "security_fail_on": cfg.security_fail_on,
+                            "max_consecutive_identical_tool_calls": cfg.max_consecutive_identical_tool_calls,
                         },
                     )
                     return
@@ -720,22 +757,62 @@ class AgentOpsFirewallServer:
                 session_id = str(self.headers.get("X-Session-Id") or payload.get("session_id") or "default")
                 model, est_in, est_out, est_cost = _estimate_request_cost(payload, cfg.default_estimated_output_tokens)
 
-                # GATE 1: Pre-Request AgentShield Security Gate (blocks BEFORE upstream!)
+                # GATE 1A: Pre-Request MCP `tools/call` Policy Gate (blocks BEFORE upstream!)
+                mcp_pol = evaluate_mcp_tool_call(payload, mcp_policy)
+                if mcp_pol["blocked"]:
+                    ledger.record_decision(
+                        session_id=session_id,
+                        model=model,
+                        decision="403_MCP_POLICY_BLOCK",
+                        http_status=403,
+                        security_ms=mcp_pol["duration_ms"],
+                        risk_score=mcp_pol["risk_score"],
+                        owasp_ids=mcp_pol["owasp_ids"],
+                        rule_ids=mcp_pol["rule_ids"],
+                        estimated_usd=est_cost,
+                        actual_usd=0.0,
+                        reason="MCP_POLICY_BLOCKED",
+                        preview_scrubbed=mcp_pol["preview_scrubbed"],
+                    )
+                    self._send_json(
+                        403,
+                        {
+                            "error": {
+                                "code": "MCP_POLICY_BLOCKED",
+                                "tool_name": mcp_pol["tool_name"],
+                                "risk_score": mcp_pol["risk_score"],
+                                "owasp_ids": mcp_pol["owasp_ids"],
+                                "rule_ids": mcp_pol["rule_ids"],
+                                "scan_ms": mcp_pol["duration_ms"],
+                                "session_id": session_id,
+                                "violations": mcp_pol["violations"],
+                            }
+                        },
+                        extra={
+                            "X-AgentOps-Decision": "403_MCP_POLICY_BLOCK",
+                            "X-AgentOps-Security-Ms": f"{mcp_pol['duration_ms']:.3f}",
+                        },
+                    )
+                    return
+
+                # GATE 1B: Pre-Request AgentShield Security Gate (blocks BEFORE upstream!)
                 sec = inspect_outbound_payload(payload, fail_on=cfg.security_fail_on)
+                total_sec_ms = round(float(sec["duration_ms"]) + float(mcp_pol["duration_ms"]), 3)
+                preview_text = mcp_pol["preview_scrubbed"] if mcp_pol["is_mcp_tool_call"] else sec["preview_scrubbed"]
                 if sec["blocked"]:
                     ledger.record_decision(
                         session_id=session_id,
                         model=model,
                         decision="403_SECURITY_BLOCK",
                         http_status=403,
-                        security_ms=sec["duration_ms"],
+                        security_ms=total_sec_ms,
                         risk_score=sec["risk_score"],
                         owasp_ids=sec["owasp_ids"],
                         rule_ids=sec["rule_ids"],
                         estimated_usd=est_cost,
                         actual_usd=0.0,
                         reason="AGENTSHIELD_BLOCKED",
-                        preview_scrubbed=sec["preview_scrubbed"],
+                        preview_scrubbed=preview_text,
                     )
                     self._send_json(
                         403,
@@ -746,41 +823,73 @@ class AgentOpsFirewallServer:
                                 "risk_score": sec["risk_score"],
                                 "owasp_ids": sec["owasp_ids"],
                                 "rule_ids": sec["rule_ids"],
-                                "scan_ms": sec["duration_ms"],
+                                "scan_ms": total_sec_ms,
                                 "session_id": session_id,
                                 "findings": sec["findings"],
                             }
                         },
                         extra={
                             "X-AgentOps-Decision": "403_SECURITY_BLOCK",
-                            "X-AgentOps-Security-Ms": f"{sec['duration_ms']:.3f}",
+                            "X-AgentOps-Security-Ms": f"{total_sec_ms:.3f}",
                         },
                     )
                     return
 
-                # GATE 2: Pre-Request TokenForge Hard USD Budget Gate (blocks BEFORE upstream!)
+                # GATE 2A: Per-Session Spend-Velocity & Identical Tool-Call Loop Circuit-Breaker (HTTP 429 + Retry-After)
+                tool_sig = mcp_pol["tool_signature"]
+                vel = velocity_breaker.check(session_id, est_cost, tool_signature=tool_sig)
+                if not vel["allowed"]:
+                    ledger.record_decision(
+                        session_id=session_id,
+                        model=model,
+                        decision="429_VELOCITY_BLOCK",
+                        http_status=429,
+                        security_ms=total_sec_ms,
+                        risk_score=sec["risk_score"],
+                        owasp_ids=[],
+                        rule_ids=[],
+                        estimated_usd=est_cost,
+                        actual_usd=0.0,
+                        reason=str(vel.get("code", "SPEND_VELOCITY_EXCEEDED")),
+                        preview_scrubbed=preview_text,
+                    )
+                    self._send_json(
+                        429,
+                        {"error": vel},
+                        extra={
+                            "Retry-After": str(vel["retry_after_seconds"]),
+                            "X-AgentOps-Decision": "429_VELOCITY_BLOCK",
+                            "X-AgentOps-Security-Ms": f"{total_sec_ms:.3f}",
+                        },
+                    )
+                    return
+
+                # GATE 2B: Pre-Request TokenForge Hard USD Budget Gate (blocks BEFORE upstream!)
                 allowed, info = ledger.budget.check_and_reserve(session_id, model, est_cost, bcfg)
                 if not allowed:
+                    err_info = dict(info)
+                    err_info.setdefault("retry_after_seconds", int(cfg.retry_after_seconds))
                     ledger.record_decision(
                         session_id=session_id,
                         model=model,
                         decision="429_BUDGET_BLOCK",
                         http_status=429,
-                        security_ms=sec["duration_ms"],
+                        security_ms=total_sec_ms,
                         risk_score=sec["risk_score"],
                         owasp_ids=[],
                         rule_ids=[],
                         estimated_usd=est_cost,
                         actual_usd=0.0,
                         reason=str(info.get("reason", "BUDGET_CAP_EXCEEDED")),
-                        preview_scrubbed=sec["preview_scrubbed"],
+                        preview_scrubbed=preview_text,
                     )
                     self._send_json(
                         429,
-                        {"error": info},
+                        {"error": err_info},
                         extra={
+                            "Retry-After": str(err_info["retry_after_seconds"]),
                             "X-AgentOps-Decision": "429_BUDGET_BLOCK",
-                            "X-AgentOps-Security-Ms": f"{sec['duration_ms']:.3f}",
+                            "X-AgentOps-Security-Ms": f"{total_sec_ms:.3f}",
                         },
                     )
                     return
@@ -788,19 +897,20 @@ class AgentOpsFirewallServer:
                 # Dry-run mode when upstream_url is unset
                 if not cfg.upstream_url:
                     ledger.budget.record_spend(session_id, model, est_in, 0, est_out, est_cost, status="dry_run_ok")
+                    velocity_breaker.commit(session_id, est_cost, tool_signature=tool_sig)
                     ledger.record_decision(
                         session_id=session_id,
                         model=model,
                         decision="ALLOW",
                         http_status=200,
-                        security_ms=sec["duration_ms"],
+                        security_ms=total_sec_ms,
                         risk_score=sec["risk_score"],
                         owasp_ids=[],
                         rule_ids=[],
                         estimated_usd=est_cost,
                         actual_usd=est_cost,
                         reason="dry_run_allowed",
-                        preview_scrubbed=sec["preview_scrubbed"],
+                        preview_scrubbed=preview_text,
                     )
                     self._send_json(
                         200,
@@ -810,13 +920,13 @@ class AgentOpsFirewallServer:
                             "decision": "ALLOW",
                             "model": model,
                             "session_id": session_id,
-                            "security_scan_ms": sec["duration_ms"],
+                            "security_scan_ms": total_sec_ms,
                             "recorded_cost_usd": round(est_cost, 6),
                             "usage": {"prompt_tokens": est_in, "completion_tokens": est_out},
                         },
                         extra={
                             "X-AgentOps-Decision": "ALLOW",
-                            "X-AgentOps-Security-Ms": f"{sec['duration_ms']:.3f}",
+                            "X-AgentOps-Security-Ms": f"{total_sec_ms:.3f}",
                             "X-AgentOps-Cost-USD": f"{est_cost:.6f}",
                         },
                     )
@@ -824,7 +934,7 @@ class AgentOpsFirewallServer:
 
                 # Forward verified clean & within-budget request to upstream
                 target_url = cfg.upstream_url.rstrip("/") + self.path
-                fwd_headers = {"Content-Type": "application/json", "User-Agent": "AgentOps-Guard/1.0"}
+                fwd_headers = {"Content-Type": "application/json", "User-Agent": "AgentOps-Guard/1.1"}
                 for h_name in ("Authorization", "x-api-key", "anthropic-version"):
                     val = self.headers.get(h_name)
                     if val:
@@ -848,19 +958,20 @@ class AgentOpsFirewallServer:
                 rate = _resolve_model_rate(model)
                 act_cost, _, _, _ = _calculate_call_cost(rate, act_in, act_out, cached_tokens=act_ca)
                 ledger.budget.record_spend(session_id, model, act_in, act_ca, act_out, act_cost, status="forwarded_ok")
+                velocity_breaker.commit(session_id, act_cost, tool_signature=tool_sig)
                 ledger.record_decision(
                     session_id=session_id,
                     model=model,
                     decision="ALLOW",
                     http_status=resp_status,
-                    security_ms=sec["duration_ms"],
+                    security_ms=total_sec_ms,
                     risk_score=sec["risk_score"],
                     owasp_ids=[],
                     rule_ids=[],
                     estimated_usd=est_cost,
                     actual_usd=act_cost,
                     reason="forwarded_ok",
-                    preview_scrubbed=sec["preview_scrubbed"],
+                    preview_scrubbed=preview_text,
                 )
 
                 self._send_bytes(
@@ -869,7 +980,7 @@ class AgentOpsFirewallServer:
                     "application/json; charset=utf-8",
                     extra={
                         "X-AgentOps-Decision": "ALLOW",
-                        "X-AgentOps-Security-Ms": f"{sec['duration_ms']:.3f}",
+                        "X-AgentOps-Security-Ms": f"{total_sec_ms:.3f}",
                         "X-AgentOps-Cost-USD": f"{act_cost:.6f}",
                     },
                 )

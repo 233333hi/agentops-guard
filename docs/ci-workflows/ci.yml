@@ -21,7 +21,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      - name: Run isolated dual-gate firewall test suite
+      - name: Run isolated dual-gate firewall & MCP policy test suite
         run: python -m pytest tests/ -v
-      - name: Run loopback E2E self-test (200 ALLOW / 403 SECURITY / 429 BUDGET)
+      - name: Run loopback E2E self-test (200 ALLOW / 403 SECURITY & MCP POLICY / 429 LOOP & BUDGET)
         run: python -m agentops_guard.cli self-test
+      - name: Verify CLI MCP tools/call policy audit
+        run: python -m agentops_guard.cli audit-mcp --tool read_file --args-json '{"path":"README.md"}' --allow-tools read_file

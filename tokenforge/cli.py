@@ -11,6 +11,12 @@ from typing import List, Optional
 
 from .analyzer import analyze_events, analyze_jsonl_file, generate_synthetic_trajectory
 from .budget_proxy import BudgetConfig, BudgetProxyServer
+from .cache_and_routing_optimizer import (
+    optimize_multi_model_routing,
+    run_optimizer_bundle,
+    simulate_prompt_cache,
+    simulate_runaway_blast_radius,
+)
 from .license_verifier import verify_license_key
 from .pricing import MODEL_PRICING, load_custom_pricing
 from .reporter import format_terminal_report, render_finops_html
@@ -96,6 +102,107 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_optimize_routing(args: argparse.Namespace) -> int:
+    reg = load_custom_pricing(Path(args.pricing_json)) if args.pricing_json else None
+    rep = run_optimizer_bundle(
+        cache_model=args.model,
+        prefix_tokens=args.prefix_tokens,
+        dynamic_input_tokens=args.dynamic_tokens,
+        output_tokens=args.output_tokens,
+        turns_per_session=args.turns,
+        cache_hit_rate=args.cache_hit_rate,
+        ttl_evictions=args.ttl_evictions,
+        tasks_per_day=args.tasks_per_day,
+        baseline_model=args.baseline_model,
+        t1_model=args.t1_model,
+        t2_model=args.t2_model,
+        t3_model=args.t3_model,
+        session_cap_usd=args.session_cap,
+        pricing_registry=reg,
+    )
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        pc = rep["prompt_cache_simulation"]
+        rt = rep["multi_model_routing"]
+        bl = rt["runaway_blast_radius"]
+        print(f"TokenForge Pro v1.1.0 — Prompt-Cache & Multi-Model Routing Optimizer")
+        print("-" * 74)
+        print(
+            f"Prompt Cache ({pc['model']}): uncached=${pc['session_economics']['uncached_usd']:.5f} -> "
+            f"cached=${pc['session_economics']['cached_usd']:.5f} "
+            f"(save {pc['session_economics']['savings_pct']:.1f}%, ${pc['monthly_economics']['savings_usd']:,.2f}/mo, "
+            f"break-even={pc['break_even']['reads_per_write_exact']} reads / turn {pc['break_even']['min_turns_1_write']})"
+        )
+        print(
+            f"Multi-Model Routing ({rt['tasks_per_day']}/day vs {rt['baseline_model']}): "
+            f"${rt['monthly_economics']['baseline_usd']:,.2f}/mo -> ${rt['monthly_economics']['routed_usd']:,.2f}/mo "
+            f"(save {rt['monthly_economics']['savings_pct']:.1f}%, ${rt['monthly_economics']['savings_usd']:,.2f}/mo)"
+        )
+        print(
+            f"Runaway Loop Blast Radius ({bl['loop_iterations']} iters @ cap ${bl['session_cap_usd']:.2f}): "
+            f"unguarded=${bl['unguarded_loop_usd']:.2f} -> capped=${bl['capped_loop_usd']:.2f} "
+            f"(HTTP 429 at iter #{bl['trip_iteration']}, -{bl['blast_radius_reduction_pct']:.1f}%)"
+        )
+    return 0
+
+
+def _cmd_self_test(_args: argparse.Namespace) -> int:
+    # 1. Pricing & high-speed analyzer check
+    events = generate_synthetic_trajectory(n_events=5000, seed=42)
+    _ = analyze_events(events[:200])
+    an = analyze_events(events)
+
+    # 2. Prompt-cache strict monotonicity & Anthropic 1.25x break-even check
+    c0 = simulate_prompt_cache(model="claude-sonnet-4-6", cache_hit_rate=0.0, turns_per_session=10)
+    c50 = simulate_prompt_cache(model="claude-sonnet-4-6", cache_hit_rate=0.50, turns_per_session=10)
+    c90 = simulate_prompt_cache(model="claude-sonnet-4-6", cache_hit_rate=0.90, turns_per_session=10)
+    mono_ok = (
+        c0["session_economics"]["savings_usd"]
+        < c50["session_economics"]["savings_usd"]
+        < c90["session_economics"]["savings_usd"]
+    )
+    be_ok = abs(c90["break_even"]["reads_per_write_exact"] - (0.25 / 0.90)) < 1e-3
+
+    # 3. Multi-model routing savings + HTTP 429 blast-radius cap invariant
+    rt = optimize_multi_model_routing(tasks_per_day=1000, baseline_model="claude-opus-4-6", session_cap_usd=2.0)
+    routing_ok = (
+        rt["monthly_economics"]["savings_usd"] > 0.0
+        and rt["runaway_blast_radius"]["http_429_triggered"] is True
+        and rt["runaway_blast_radius"]["capped_loop_usd"] <= 2.0 + 1e-9
+    )
+
+    # 4. Non-loopback bind refusal check
+    refused_0000 = False
+    try:
+        BudgetConfig(host="0.0.0.0")
+    except ValueError:
+        refused_0000 = True
+
+    ok = (
+        len(MODEL_PRICING) >= 28
+        and an.events_analyzed == 5000
+        and an.throughput_events_per_sec >= 50_000.0
+        and mono_ok
+        and be_ok
+        and routing_ok
+        and refused_0000
+    )
+    out = {
+        "ok": ok,
+        "version": "1.1.0",
+        "models_registered": len(MODEL_PRICING),
+        "analyzer_events_per_sec": round(an.throughput_events_per_sec, 1),
+        "cache_monotonic_ok": mono_ok,
+        "cache_breakeven_ok": be_ok,
+        "routing_savings_pct": rt["monthly_economics"]["savings_pct"],
+        "blast_radius_reduction_pct": rt["runaway_blast_radius"]["blast_radius_reduction_pct"],
+        "refused_non_loopback": refused_0000,
+    }
+    print(json.dumps(out, indent=2))
+    return 0 if ok else 1
+
+
 def _cmd_verify_license(args: argparse.Namespace) -> int:
     st = verify_license_key(
         args.key,
@@ -135,6 +242,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_px.add_argument("--db", default="", help="Optional SQLite WAL ledger file path")
     p_px.add_argument("--run-seconds", type=float, default=0.0, help="Bounded runtime seconds (0 = until Ctrl+C)")
     p_px.set_defaults(func=_cmd_proxy)
+
+    p_opt = sub.add_parser("optimize-routing", help="Simulate prompt-cache break-even & tiered multi-model cost routing")
+    p_opt.add_argument("--model", default="claude-sonnet-4-6", help="Model for prompt-cache hit-rate simulation")
+    p_opt.add_argument("--prefix-tokens", type=int, default=12000)
+    p_opt.add_argument("--dynamic-tokens", type=int, default=2000)
+    p_opt.add_argument("--output-tokens", type=int, default=800)
+    p_opt.add_argument("--turns", type=int, default=12)
+    p_opt.add_argument("--cache-hit-rate", type=float, default=0.85)
+    p_opt.add_argument("--ttl-evictions", type=int, default=0)
+    p_opt.add_argument("--tasks-per-day", type=int, default=1000)
+    p_opt.add_argument("--baseline-model", default="claude-opus-4-6")
+    p_opt.add_argument("--t1-model", default="gemini-2.5-flash")
+    p_opt.add_argument("--t2-model", default="claude-sonnet-4-6")
+    p_opt.add_argument("--t3-model", default="claude-opus-4-6")
+    p_opt.add_argument("--session-cap", type=float, default=2.0)
+    p_opt.add_argument("--pricing-json", default="", help="Optional custom model pricing JSON overlay")
+    p_opt.add_argument("--json", action="store_true")
+    p_opt.set_defaults(func=_cmd_optimize_routing)
+
+    sub.add_parser("self-test", help="Run end-to-end pure-stdlib verification (pricing, analyzer, cache/routing, 429 guard)").set_defaults(func=_cmd_self_test)
 
     p_lic = sub.add_parser("verify-license", help="Verify an offline TFORGE- license key")
     p_lic.add_argument("--key", required=True)

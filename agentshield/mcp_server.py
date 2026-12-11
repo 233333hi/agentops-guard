@@ -10,12 +10,13 @@ Handles:
 - `tools/list`
 - `tools/call`
 
-Exposes 5 security tools:
+Exposes 6 security tools:
 1. `scan_prompt`
 2. `audit_mcp_tools`
 3. `scan_secrets`
 4. `audit_path`
 5. `check_supply_chain`
+6. `attribute_operator_session`
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import json
 import sys
 from typing import Any, Dict, IO, List, Optional
 
+from .attribution import attribute_session
 from .detectors import redact_secrets
 from .scanner import (
     audit_mcp_manifest,
@@ -33,7 +35,7 @@ from .scanner import (
 )
 
 SERVER_NAME = "agentshield-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 MCP_TOOLS: List[Dict[str, Any]] = [
@@ -171,6 +173,30 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "attribute_operator_session",
+        "description": (
+            "Forensic operator attribution & rogue-agent early warning over structured tool-call traces "
+            "([{ts_ms, actor_hint?, tool, payload, response?, status?}]). Returns calibrated 3-class probabilities "
+            "(HUMAN_OPERATOR / AUTONOMOUS_AGENT / ROGUE_HIJACKED_AGENT), causal injection-to-pivot detection, "
+            "early-warning severity (LOW/ELEVATED/CRITICAL), and itemized forensic evidence in <1ms."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "events": {
+                    "type": "array",
+                    "description": "Ordered list of session events [{ts_ms, actor_hint?, tool, payload, response?, status?}].",
+                    "items": {"type": "object"},
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional trace/session identifier.",
+                },
+            },
+            "required": ["events"],
+        },
+    },
 ]
 
 
@@ -283,6 +309,27 @@ def _call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         )
         return {
             "content": [{"type": "text", "text": json.dumps(res.to_dict(), ensure_ascii=False)}],
+            "isError": False,
+        }
+
+    if name == "attribute_operator_session":
+        if "events" not in arguments or not isinstance(arguments["events"], list):
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps({"error": "Missing required array parameter `events`."}),
+                    }
+                ],
+                "isError": True,
+            }
+        sid = arguments.get("session_id")
+        res_attr = attribute_session(
+            arguments["events"],
+            session_id=str(sid) if sid is not None else None,
+        )
+        return {
+            "content": [{"type": "text", "text": json.dumps(res_attr.to_dict(), ensure_ascii=False)}],
             "isError": False,
         }
 
