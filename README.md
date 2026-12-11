@@ -41,9 +41,11 @@ python -m agentops_guard.cli serve --port 8420 --session-cap 2.00 --daily-cap 10
 ![AgentOps Guard Feature Card](docs/assets/agentops-feature-1200x675.png)
 
 Need commercial team/org distribution rights, offline Ed25519 `AGOPS` licensing, bundled `AgentShield Pro` + `TokenForge Pro` CI/MCP policy packs, and 14-day refund protection?
-- **AgentOps Guard Enterprise Bundle ($129 Team [5 seats] · $299 Org Unlimited):** [https://lllooo165.itch.io/agentops-guard](https://lllooo165.itch.io/agentops-guard)
+- **AgentOps Guard Enterprise Bundle ($129 Team [5 seats] · $299 Org Unlimited — Live Paid Checkout):** [https://lllooo165.itch.io/agentops-guard](https://lllooo165.itch.io/agentops-guard)
 - **Standalone AgentShield Pro ($19 / $49 / $149):** [https://lllooo165.itch.io/agentshield-pro](https://lllooo165.itch.io/agentshield-pro)
 - **Standalone TokenForge Pro ($29 / $79 / $199):** [https://lllooo165.itch.io/tokenforge-pro](https://lllooo165.itch.io/tokenforge-pro)
+- **Try Live Firewall Sandbox:** [https://caliperdev.site/playgrounds/agentops_firewall_sandbox.html](https://caliperdev.site/playgrounds/agentops_firewall_sandbox.html)
+- **Official Storefront & Pricing:** [https://caliperdev.site/pricing.html](https://caliperdev.site/pricing.html)
 
 ## License
 
